@@ -38,13 +38,24 @@ import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.net.URL
 
-// --- DATA MODELS ---
-data class KaraokeWord(val text: String, val startTime: Long)
+/** * --- DATA MODELS ---
+ * duration: Crucial for letter-by-letter coloring.
+ * Since XML doesn't provide it, we calculate it during parsing.
+ */
+data class KaraokeWord(
+    val text: String,
+    val startTime: Long,
+    var duration: Long = 600L
+)
+
 data class KaraokeLine(val words: List<KaraokeWord>) {
     val startTime: Long get() = words.firstOrNull()?.startTime ?: 0L
 }
 
-// --- VIEWMODEL ---
+/**
+ * --- VIEWMODEL ---
+ * Manages ExoPlayer state and lyric synchronization.
+ */
 class PlayerViewModel(context: android.content.Context) : ViewModel() {
     private val exoPlayer = ExoPlayer.Builder(context).build()
 
@@ -53,7 +64,7 @@ class PlayerViewModel(context: android.content.Context) : ViewModel() {
     var totalDuration by mutableLongStateOf(0L)
     var isPlaying by mutableStateOf(false)
 
-    // Calculate active line index based on current playback position
+    // Derived state: Automatically finds the current line based on playback time
     val activeLineIndex by derivedStateOf {
         val index = lyrics.indexOfLast { it.startTime <= currentPosition }
         if (index == -1) 0 else index
@@ -73,23 +84,22 @@ class PlayerViewModel(context: android.content.Context) : ViewModel() {
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) {
-                    totalDuration = exoPlayer.duration
-                }
-            }
-            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                Log.e("KARAOKE", "ExoPlayer Error: ${error.message}")
+                if (state == Player.STATE_READY) totalDuration = exoPlayer.duration
             }
         })
 
+        // Background loop to update UI position every 30ms for smooth letter coloring
         viewModelScope.launch {
             while (true) {
                 currentPosition = exoPlayer.currentPosition
-                delay(50)
+                delay(30)
             }
         }
     }
 
+    /**
+     * Parsing Logic: Calculates word duration by measuring the gap between word timestamps.
+     */
     private fun loadLyrics() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -120,6 +130,10 @@ class PlayerViewModel(context: android.content.Context) : ViewModel() {
                         }
                         XmlPullParser.END_TAG -> {
                             if (tagName == "param" && currentWords.isNotEmpty()) {
+                                // NOTE: Here we set the duration of word [i] as the time until word [i+1] starts
+                                for (i in 0 until currentWords.size - 1) {
+                                    currentWords[i].duration = (currentWords[i + 1].startTime - currentWords[i].startTime).coerceAtMost(1000L)
+                                }
                                 lines.add(KaraokeLine(currentWords.toList()))
                                 currentWords.clear()
                             }
@@ -128,11 +142,9 @@ class PlayerViewModel(context: android.content.Context) : ViewModel() {
                     eventType = parser.next()
                 }
 
-                withContext(Dispatchers.Main) {
-                    lyrics = lines
-                }
+                withContext(Dispatchers.Main) { lyrics = lines }
             } catch (e: Exception) {
-                Log.e("KARAOKE", "Parsing Error: ${e.localizedMessage}")
+                Log.e("KARAOKE", "Error: ${e.localizedMessage}")
             }
         }
     }
@@ -150,7 +162,9 @@ class PlayerViewModel(context: android.content.Context) : ViewModel() {
     }
 }
 
-// --- UI COMPONENTS ---
+/**
+ * --- UI COMPONENTS ---
+ */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -180,38 +194,18 @@ fun PlayerScreen(viewModel: PlayerViewModel, modifier: Modifier) {
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Black)
             )
 
-            // Lyric Display Area
             Box(modifier = Modifier.weight(1f)) {
                 LyricList(viewModel)
 
-                // 3, 2, 1 Countdown
+                // Big screen countdown
                 if (viewModel.isPlaying && secondsUntilStart in 1..3) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = secondsUntilStart.toString(),
-                            color = Color.Yellow,
-                            fontSize = 150.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
+                        Text(text = secondsUntilStart.toString(), color = Color.Yellow, fontSize = 150.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
 
-            // COMING UP Text (Removed redundant preview, since list shows it now)
-            val nextLineIndex = viewModel.activeLineIndex + 1
-            val nextLine = viewModel.lyrics.getOrNull(nextLineIndex)
-            if (nextLine != null) {
-                Text(
-                    text = "COMING UP: ${nextLine.words.joinToString("") { it.text }}",
-                    color = Color.Gray,
-                    fontSize = 14.sp,
-                    fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
-                    modifier = Modifier.padding(bottom = 8.dp).fillMaxWidth(),
-                    textAlign = TextAlign.Center
-                )
-            }
-
-            // Timers
+            // Timeline & Progress controls
             Row(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(formatTime(currentMs), color = Color.White)
                 Text("-" + formatTime((viewModel.totalDuration - currentMs).coerceAtLeast(0L)), color = Color.Yellow)
@@ -235,6 +229,10 @@ fun PlayerScreen(viewModel: PlayerViewModel, modifier: Modifier) {
     }
 }
 
+/**
+ * --- LYRIC LIST ---
+ * Controls the auto-scrolling to keep the current line at the top.
+ */
 @Composable
 fun LyricList(viewModel: PlayerViewModel) {
     val listState = rememberLazyListState()
@@ -242,53 +240,50 @@ fun LyricList(viewModel: PlayerViewModel) {
     val activeIndex = viewModel.activeLineIndex
     val currentPos = viewModel.currentPosition
 
-    // Predictive Scroll: Start moving 1.5 seconds before next line
-    val nextLineStart = lines.getOrNull(activeIndex + 1)?.startTime ?: Long.MAX_VALUE
-    val isNearNextLine = (nextLineStart - currentPos) < 1500
-
-    LaunchedEffect(activeIndex, isNearNextLine) {
+    // EFFECT: Instantly snaps the active line to the top of the list
+    LaunchedEffect(activeIndex) {
         if (lines.isNotEmpty()) {
-            // FIX 1: Use scrollToItem (snap) instead of animateScrollToItem (float)
-            // to keep the active line immediately at the very top.
-            val target = if (isNearNextLine && activeIndex + 1 < lines.size) activeIndex + 1 else activeIndex
-            listState.scrollToItem(target)
+            listState.scrollToItem(activeIndex)
         }
     }
 
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        // FIX 2: Reduced vertical padding. The active line is now at the top.
-        contentPadding = PaddingValues(top = 20.dp, bottom = 100.dp)
+        contentPadding = PaddingValues(top = 20.dp, bottom = 300.dp)
     ) {
         itemsIndexed(lines) { index, line ->
             val isLineActive = index == activeIndex
             val isPassed = index < activeIndex
 
-            // FIX 3: Unify font size and weight.
-            // All lines are now the same size (32.sp) and Bold.
-            val fontSize = 32.sp
-            val fontWeight = FontWeight.Bold
-
-            // Differentiate lines using only color and opacity
-            val baseColor = if (isLineActive) Color.White else Color.Gray
-            val opacity = when {
-                isLineActive -> 1f
-                isPassed -> 0.1f // Very dim, about to vanish
-                else -> 0.7f    // Future line (lighter than active)
-            }
-
+            /**
+             * LETTER-BY-LETTER COLORING LOGIC - tô màu từng ký tự
+             * Breaks the word into individual chars and calculates a timestamp for each.
+             */
             val annotatedString = buildAnnotatedString {
                 line.words.forEach { word ->
-                    val isWordSung = currentPos >= word.startTime
-                    withStyle(style = SpanStyle(
-                        // Word coloring logic
-                        color = if (isLineActive && isWordSung) Color.Yellow
-                        else baseColor.copy(alpha = opacity),
-                        fontSize = fontSize,
-                        fontWeight = fontWeight
-                    )) {
-                        append(word.text)
+                    // Split the word's duration equally among its letters
+                    val charDuration = if (word.text.isNotEmpty()) word.duration / word.text.length else 0L
+
+                    word.text.forEachIndexed { charIndex, char ->
+                        // The specific millisecond this exact letter should turn yellow
+                        val charStartTime = word.startTime + (charIndex * charDuration)
+                        val isCharSung = currentPos >= charStartTime || isPassed
+
+                        val color = when {
+                            isLineActive && isCharSung -> Color.Yellow // Current line, letter is hit
+                            isLineActive -> Color.White               // Current line, letter coming up
+                            isPassed -> Color.Gray.copy(alpha = 0.1f) // Already finished line
+                            else -> Color.Gray.copy(alpha = 0.7f)     // Future lines (lighter/dimmer)
+                        }
+
+                        withStyle(style = SpanStyle(
+                            color = color,
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Bold
+                        )) {
+                            append(char)
+                        }
                     }
                 }
             }
@@ -297,7 +292,7 @@ fun LyricList(viewModel: PlayerViewModel) {
                 text = annotatedString,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                lineHeight = 42.sp // Ensure spaces between lines remain consistent
+                lineHeight = 42.sp
             )
         }
     }
